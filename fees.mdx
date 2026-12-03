@@ -1,0 +1,138 @@
+---
+title: Fees and quotes
+description: What an invoice costs, who pays it, and how to price an invoice before you create it.
+---
+
+## What an invoice costs
+
+An invoice has one fee. It is the platform commission plus any network costs
+that are passed on with it:
+
+| Part | Applies to |
+|---|---|
+| Platform commission | Every invoice: a percentage of the amount, with a minimum per invoice. Your rate and minimum are shown in the dashboard. |
+| TRON network surcharge | TRC-20 tokens on TRON (`usdt_tron`): the network energy needed to move the token off the deposit address. Nothing on other assets, and nothing on TRON when no energy has to be bought. |
+| TRON address activation | `usdt_tron`, and only if your account passes this cost on: the one-time 1.01 TRX that activates a new deposit address. |
+
+The API reports the total, in two units:
+
+- `fee_amount`: in the invoice's crypto asset.
+- `fee_fiat_amount`: in the invoice's `fiat_currency`.
+
+## Who pays: `fee_bearer`
+
+`fee_bearer` on the invoice decides which side pays the fee:
+
+- `client`: the fee is added on top of the amount. The customer sends more,
+  and your balance is credited the full invoice amount.
+- `merchant`: the customer sends exactly the invoice amount, and the fee is
+  deducted from what your balance is credited.
+
+If `fee_bearer` is omitted, the invoice uses the default you set in the
+dashboard. Without a default it is `client`.
+
+A 50 USD invoice in `usdt_tron`, at a 1.8% commission and a 0.45 USD network
+surcharge, has a fee of 1.35 USDT (1.35 USD):
+
+| `fee_bearer` | Customer sends | Your balance is credited |
+|---|---|---|
+| `client` | 51.35 USDT | 50.00 USD |
+| `merchant` | 50.00 USDT | 48.65 USD |
+
+## The fee on an invoice
+
+The create response, `GET /api/v2/invoices/{id}`, `GET /api/v2/invoices` and the
+[webhook](./webhooks) all carry `fee_amount` and `fee_fiat_amount`.
+
+- An invoice created without `asset` has nothing to price yet, so both are
+  `null` until the customer picks a currency on the hosted checkout.
+- At creation, the fee is calculated on the requested amount. Each payment
+  that arrives prices it again, so once a payment is in, it is the fee on what
+  actually arrived. An underpayment or overpayment changes it.
+
+## Quote an invoice before creating it
+
+`GET /api/v2/invoices/quote` prices an invoice without creating it. It uses the
+same calculation as `POST /api/v2/invoices`, so you can show the customer the
+exact total before you send them to the checkout, or compare currencies.
+
+| Query parameter | Meaning |
+|---|---|
+| `amount` | Required. The invoice amount in `fiat_currency`. |
+| `fiat_currency` | Fiat currency of `amount`. Default `USD`. |
+| `assets` | Asset keys, comma-separated (`usdt_tron,btc_btc`) or as a repeated parameter. If omitted, every asset the hosted checkout offers your customers is quoted, minus your excluded coins. |
+| `fee_bearer` | `client` or `merchant`, as on create. Default: your dashboard setting. |
+| `price_modifier` | Percent discount (positive) or markup (negative), as on create. |
+
+```bash
+curl "https://api.pawpayments.com/api/v2/invoices/quote?amount=50&fiat_currency=USD&assets=usdt_tron,btc_btc" \
+  -H "x-api-key: $PAW_API_KEY"
+```
+
+```json
+{
+  "ok": true,
+  "result": {
+    "fiat_currency": "USD",
+    "amount": 50.0,
+    "fee_bearer": "client",
+    "quoted_at": 1763398800,
+    "quotes": [
+      {
+        "asset": "usdt_tron",
+        "amount": 51.35,
+        "fee_amount": 1.35,
+        "fee_fiat_amount": 1.35,
+        "credit_usd": 50.0
+      },
+      {
+        "asset": "btc_btc",
+        "amount": 0.001018,
+        "fee_amount": 0.000018,
+        "fee_fiat_amount": 0.9,
+        "credit_usd": 50.0
+      }
+    ],
+    "unavailable": []
+  }
+}
+```
+
+Each quote gives the following:
+
+- `amount`: what the customer sends, in the asset. It is the `amount` an invoice
+  created now with the same parameters would ask for.
+- `fee_amount` and `fee_fiat_amount`: the fee, in the asset and in
+  `fiat_currency`.
+- `credit_usd`: what your balance is credited, in USD (the currency balances
+  are kept in), if the customer sends exactly `amount` before the invoice
+  expires.
+
+The `result` also has `amount` (the fiat amount that was priced, after
+`price_modifier`) and `original_amount` (the requested amount, returned only
+when a `price_modifier` was given).
+
+Notes:
+
+- **A quote is not held.** Exchange rates and the TRON surcharge change, and
+  the invoice you create is priced again at that moment. Show the quote to the
+  customer, but treat the created invoice's `amount` as what they must pay.
+- **Activation assumes a new deposit address**, which every new invoice gets. A
+  [permanent address](./billing-type#permanent-addresses) that is already
+  activated is not charged again.
+- **Assets that cannot be priced right now**, for example while an exchange
+  rate is unavailable, are listed in `unavailable` with a `reason` instead of
+  failing the whole request.
+- **Errors match invoice creation.** Invalid parameters return
+  `422 VALIDATION_ERROR`. If no asset can be priced, the response is
+  `400 INVOICE_REJECTED`. When every asset fails for the same reason (for
+  example, the amount is below the invoice minimum), the message is the one
+  `POST /api/v2/invoices` would return. When the reasons differ, they are
+  listed per asset in `error.details`.
+- **Freshness.** Quotes are priced against rates that are refreshed every few
+  seconds, and an identical request may be answered from a copy up to
+  10 seconds old (`quoted_at` tells you when it was made).
+- **Rate limit.** 3000 quotes a minute per merchant, live and sandbox keys
+  together. It is a safety fuse rather than a quota: above it the response is
+  `429 RATE_LIMITED` with a `Retry-After` header.
+- Sandbox keys work too and return the same prices.
