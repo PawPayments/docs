@@ -1,0 +1,207 @@
+---
+title: Payouts
+description: Payout minimums and network fees, who pays them, and how to price a payout before you create it.
+---
+
+A payout sends funds from your balance to an address. Create one with
+`POST /api/v2/payouts`, or several with `POST /api/v2/payouts/batch`. Both need
+a whitelisted IP and a fresh `x-uniq-id`, see
+[Authentication](./authentication#payouts-and-ip-allowlists).
+
+```bash
+curl https://api.pawpayments.com/api/v2/payouts \
+  -H "x-api-key: $PAW_API_KEY" \
+  -H "x-uniq-id: $(uuidgen)" \
+  -H "Content-Type: application/json" \
+  -d '{"asset": "usdt_tron", "amount": 25, "fiat_currency": "EUR", "address": "TXk2Y..."}'
+```
+
+`amount` is in `fiat_currency`: a fiat currency (`USD`, `EUR`, ...), converted
+into the asset at the current rate, or `native` for an amount in the asset
+itself. Your balance is kept in USD and debited in USD.
+
+## Assets and minimums
+
+`GET /api/v2/assets` tells which assets you can pay out in and what the
+smallest payout is:
+
+| Field | Meaning |
+|---|---|
+| `payouts_enabled` | `true` if you can create payouts in this asset. Always `false` with a sandbox key, because payouts are live only. |
+| `min_payout_amount` | The smallest payout, in the asset's own units (USDT for `usdt_tron`). `null`: no minimum. |
+| `min_amount` | The smallest **invoice**, in USD. It is not a payout limit. |
+
+```json
+{
+  "asset": "usdt_tron",
+  "symbol": "USDT",
+  "chain": "tron",
+  "type": "token",
+  "network_family": "tron",
+  "min_amount": 3,
+  "enabled": true,
+  "payouts_enabled": true,
+  "min_payout_amount": 10
+}
+```
+
+The minimum is checked against the payout amount in the asset. A fiat amount is
+converted first, so 10 EUR in `usdt_tron` is compared as about 10.8 USDT. The
+check comes before the network fee is deducted. A payout below the minimum is
+refused with `400 PAYOUT_FAILED` and reason `BELOW_MINIMUM`, and nothing is
+debited.
+
+## What a payout costs
+
+Payouts carry no commission. The only cost is the network cost of the
+transfer:
+
+| Part | Applies to |
+|---|---|
+| Network fee | Assets whose transfer costs gas, for example `usdc_eth`: the Ethereum gas, estimated when the payout is created. |
+| TRON network surcharge | TRC-20 tokens on TRON (`usdt_tron`): the energy the transfer needs, more when the recipient address has never been used. Nothing when no energy has to be bought. |
+
+Fees follow the network, so they change. To get the exact figure for your
+account, [quote the payout](#quote-a-payout-before-creating-it).
+
+## Who pays: `fee_bearer`
+
+`fee_bearer` on the payout decides who pays the network cost:
+
+- `client` (the default): it is deducted from what the recipient receives.
+  Your balance is debited the payout amount only.
+- `merchant`: the recipient receives the full amount, and the cost is debited
+  from your balance on top of it.
+
+A 50 USD payout in `usdc_eth` with 0.40 USD of gas:
+
+| `fee_bearer` | Recipient receives | Your balance is debited |
+|---|---|---|
+| `client` | 49.60 USDC | 50.00 USD |
+| `merchant` | 50.00 USDC | 50.40 USD |
+
+On the created payout, `amount` is what the recipient receives, `fee` and
+`fee_usd` the network fee, `energy_fee_usd` the TRON surcharge, `debit_usd`
+what your balance was debited, and `fiat_amount_usd` the payout's USD value
+before fees.
+
+## Quote a payout before creating it
+
+`GET /api/v2/payouts/quote` prices a payout without creating it. It uses the
+same calculation as `POST /api/v2/payouts`, so you can check a payout against
+the minimum and show the recipient what they will get before you send it.
+
+| Query parameter | Meaning |
+|---|---|
+| `asset` | Required. The asset key, as on create (`usdt_tron`). |
+| `amount` | Required. The payout amount in `fiat_currency`. |
+| `fiat_currency` | Required. A fiat currency, or `native` for an amount in the asset. |
+| `fee_bearer` | `client` or `merchant`, as on create. Default `client`. |
+| `address` | Optional. The recipient. With it, the fee is priced for that address and the address is checked as on create. Without it, the fee assumes a recipient that already holds the asset, and a new TRON address needs more energy. |
+
+```bash
+curl "https://api.pawpayments.com/api/v2/payouts/quote?asset=usdt_tron&amount=10&fiat_currency=EUR" \
+  -H "x-api-key: $PAW_API_KEY"
+```
+
+```json
+{
+  "ok": true,
+  "result": {
+    "asset": "usdt_tron",
+    "amount": 10.0,
+    "fiat_currency": "EUR",
+    "fee_bearer": "client",
+    "asset_amount": 10.8,
+    "amount_usd": 10.8,
+    "fee_amount": 0.0,
+    "fee_usd": 0.0,
+    "recipient_amount": 10.8,
+    "debit_usd": 10.8,
+    "min_amount": 10.0,
+    "quoted_at": 1765400000
+  }
+}
+```
+
+The quote gives the following:
+
+- `asset_amount`: the payout in the asset, `amount` converted at the current
+  rate. The minimum is checked against it.
+- `amount_usd`: its value in USD.
+- `fee_amount` and `fee_usd`: the network cost, in the asset and in USD, the
+  TRON surcharge included.
+- `recipient_amount`: what arrives at the address. It is `asset_amount` minus
+  `fee_amount` when `fee_bearer` is `client`, and `asset_amount` when it is
+  `merchant`. It becomes the created payout's `amount`.
+- `debit_usd`: what your balance is debited, in USD. It is `amount_usd`, plus
+  `fee_usd` when `fee_bearer` is `merchant`.
+- `min_amount`: the asset's minimum, in the asset's units. `null`: no minimum.
+
+Notes:
+
+- **A quote is not held.** Rates and network fees move, and the payout you
+  create is priced again at that moment.
+- **Errors match payout creation.** A payout that `POST /api/v2/payouts` would
+  refuse is refused here with the same `400 PAYOUT_FAILED` and the same
+  `reason`: below the minimum, an asset you cannot pay out in, an invalid
+  `address`, or fees that eat the whole amount. Invalid parameters return
+  `422 VALIDATION_ERROR`.
+- **Not checked:** your balance and the IP allowlist. Any IP your API key works
+  from can quote.
+- **Live keys only.** With a sandbox key the response is
+  `400 SANDBOX_UNSUPPORTED`, as for every payout endpoint.
+- **Freshness.** An identical request may be answered from a copy up to
+  10 seconds old (`quoted_at` tells you when it was priced).
+- **Temporarily unavailable.** If a rate or network fee cannot be fetched right
+  now, the response is `503 QUOTE_UNAVAILABLE`. Try again shortly.
+- **Rate limit.** 120 quotes a minute per merchant, because each one prices the
+  network fee live. Above it the response is `429 RATE_LIMITED` with a
+  `Retry-After` header.
+
+## Example: withdrawals with your own fee
+
+Say your users hold EUR balances, withdraw in `usdt_tron`, and you keep a fixed
+1 USD fee. A user who withdraws 10 EUR is worth 10.80 USD at the current rate,
+so you send a payout of 9.80 USDT. That is below the 10 USDT minimum, and the
+payout is refused.
+
+So the amount you send, after your own fee, must be at least
+`min_payout_amount`. Two ways to make sure it is:
+
+- **Check each withdrawal.** Quote the amount you are about to send
+  (`amount=9.8&fiat_currency=native`). A `BELOW_MINIMUM` reason means you
+  should show the user the minimum instead of creating the payout.
+- **Set a minimum withdrawal for your users.** Take the smallest payout plus
+  your fee, 10 + 1 = 11 USD here, and convert it into EUR with
+  `GET /api/v2/rates?base=EUR&assets=usdt_tron` (the price of USDT in EUR).
+  Round it up a little, because the rate can move between your calculation and
+  the payout.
+
+## Errors
+
+A refused payout returns `400 PAYOUT_FAILED`. The `message` is for people, and
+`details.reason` is for your code:
+
+```json
+{
+  "ok": false,
+  "error": {
+    "code": "PAYOUT_FAILED",
+    "message": "Minimum payout amount for usdt_tron is 10 USDT",
+    "details": { "reason": "BELOW_MINIMUM" }
+  }
+}
+```
+
+| `reason` | Meaning |
+|---|---|
+| `BELOW_MINIMUM` | The payout is below the asset's `min_payout_amount`. |
+| `AMOUNT_TOO_SMALL` | With `fee_bearer` `client`, the network cost is at least as large as the payout, so nothing would arrive. |
+| `ASSET_NOT_ALLOWED` | You cannot pay out in this asset (`payouts_enabled` is `false`). |
+| `INVALID_ADDRESS` | The address is not valid on the asset's network. |
+| `INSUFFICIENT_BALANCE` | Your balance does not cover `debit_usd`. Creation only, a quote does not check the balance. |
+
+More reasons may be added. Treat an unknown one, or a missing `reason`, as a
+refusal you cannot act on automatically. In a batch, each failed item carries
+its own `error` and `reason`.
