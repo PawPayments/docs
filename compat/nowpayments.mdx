@@ -1,0 +1,101 @@
+---
+title: NowPayments
+description: NowPayments-compatible routes, authentication, webhooks, and unsupported features.
+---
+
+<Note>
+  The Compatibility API works with the live API key of an approved merchant.
+  See [Migrate from another provider](/compat/overview).
+</Note>
+
+Use this base URL in an existing NowPayments integration:
+
+```text
+https://api.pawpayments.com/compat/nowpayments/v1
+```
+
+Most requests keep the NowPayments `x-api-key` header and use the Paw merchant `api_key`.
+
+## Payout Authentication
+
+NowPayments payouts normally require JWT authentication. Paw emulates that flow:
+
+- Call `POST /v1/auth`.
+- Send the Paw `api_key` as both `email` and `password`.
+- Use the returned JWT as `Authorization: Bearer <token>` for payout routes.
+
+The same payout routes also accept `x-api-key`. 2FA verification is accepted as a no-op because Paw does not require a separate 2FA step for compatibility payouts.
+
+Payout routes require the caller IP address to be present in the merchant's payout IP whitelist.
+
+## Supported
+
+Supported categories:
+
+- Status
+- Currencies
+- Minimum amount
+- Estimate
+- Payments: create, get, list
+- Hosted invoices: create, get, invoice-payment
+- Mass payouts: create, get, list
+- Payout validate-address, fee, min-amount
+- Balance (one balance, under `usd`)
+
+`payment` and `payout` lists take `limit` and `page` and come newest first; send `orderBy=asc` (`order=asc` for
+payouts) for the oldest first. Payments can be filtered by `dateFrom`, `dateTo` and `invoiceId`, payouts by `batch_id`,
+`status`, `date_from` and `date_to`. Sorting by another field is refused.
+
+## Order ID
+
+`order_id` is yours: we store the value you send (up to 255 characters) and
+return it in every response and IPN for that payment or invoice. One `order_id`
+may have several payments. A payment created without it carries our own invoice
+ID there. `purchase_id` is always our invoice ID.
+
+`success_url` and `cancel_url` of an invoice are the links back to your site on
+the payment page. They must be public `https` URLs; any other value is ignored.
+
+## Who pays the commission
+
+`is_fee_paid_by_user` decides it for a payment or an invoice: `true`, your customer pays it on top; `false`, it is
+deducted from what you receive. Without the field, the **Commission** setting in your dashboard applies. A payment with
+your own `pay_amount` asks for exactly that amount, so the commission is deducted unless you send
+`is_fee_paid_by_user: true`.
+
+## Mass payouts
+
+`unique_external_id` is optional, but send it: we pay each ID once, however late you retry. Without it, the same
+withdrawal sent again within {/* fact:compat_repeat_window */}1 hour{/* /fact */} counts as a retry and returns the existing payout. After that it is a new one. A
+batch with two equal withdrawals without IDs is refused.
+
+`fiat_amount` with `fiat_currency` overrides `amount`. A withdrawal we refuse comes back with the status `REJECTED` and
+the reason in `error`; nothing was sent for it. An ID that was already used for a different withdrawal refuses the whole
+batch with `409`, and nothing of it is sent. `GET /payout/{id}` returns the whole batch for a batch ID, or one
+withdrawal for its own ID. Scheduled payouts (`execute_at`, `interval`) are refused.
+
+## Not Supported
+
+These features are not available and return a NowPayments-shaped `501 NOT_SUPPORTED` response:
+
+- `/v1/conversion/*`
+- `/v1/subscriptions/*`
+- `/v1/subscription-plans/*`
+- `/v1/sub-partner/*`
+- `/v1/fiat-payouts/*`
+- `/v1/recurring-payments/*`
+
+These request fields are accepted but ignored:
+
+- payment `is_fixed_rate`
+- payment `payout_address`
+- payment `payout_currency`
+- payment `payout_extra_id`
+
+## Webhooks
+
+NowPayments-compatible payments and payouts send an IPN body similar to the NowPayments payment-status response and include the `x-nowpayments-sig` header.
+
+The signature is `HMAC-SHA512` over the alphabetically sorted JSON body, with numbers written as JavaScript writes them (`10`, not `10.0`), so the usual check (parse the body, sort it, encode it again) works. Configure your merchant-side verifier to use the same Paw `api_key` as the IPN secret.
+
+For the full list of supported providers, see the [migration overview](./overview).
