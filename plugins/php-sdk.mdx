@@ -1,0 +1,104 @@
+---
+title: PHP SDK
+description: Lightweight PHP client for the PawPayments API v2 and webhook signature verification.
+---
+
+`pawpayments/sdk` is a tiny dependency‑free PHP library used by all official plugins. You can also install it directly to integrate PawPayments into a custom PHP application.
+
+<CardGroup cols={2}>
+  <Card title="Install from Packagist" icon="php" href="https://packagist.org/packages/pawpayments/sdk" cta="composer require pawpayments/sdk">
+    The published Composer package.
+  </Card>
+  <Card title="View source on GitHub" icon="github" href="https://github.com/pawpayments/php-sdk" cta="pawpayments/php-sdk">
+    Source, releases, and issue tracker.
+  </Card>
+</CardGroup>
+
+| Property | Value |
+|---|---|
+| Package name | `pawpayments/sdk` |
+| Packagist | [`pawpayments/sdk`](https://packagist.org/packages/pawpayments/sdk) |
+| GitHub | [`pawpayments/php-sdk`](https://github.com/pawpayments/php-sdk) |
+| Minimum PHP | 7.4 (8.x supported) |
+| Required extensions | `ext-curl`, `ext-json` |
+| Runtime dependencies | None |
+
+## Installation
+
+```bash
+composer require pawpayments/sdk
+```
+
+For environments without Composer (legacy WHMCS / BillManager hosts) the SDK can also be vendored manually — every plugin in this repository ships an embedded copy under its own `vendor/` directory.
+
+## Quick start
+
+```php
+use PawPayments\Sdk\PawPaymentsClient;
+use PawPayments\Sdk\Exception\PawPaymentsApiException;
+
+$client = new PawPaymentsClient(
+    apiKey:  getenv('PAW_API_KEY'),
+    baseUrl: 'https://api.pawpayments.com', // default
+);
+
+try {
+    $invoice = $client->createInvoice([
+        'amount'        => '25.00',
+        'fiat_currency' => 'USD',
+        'billing_type'  => 'STATIC',
+        'extra'         => 'order-1042',
+        'notify_url'    => 'https://example.com/webhooks/paw',
+        'metadata'      => ['source' => 'custom-app', 'flow' => 'checkout'],
+    ]);
+
+    header('Location: ' . $invoice['payment_url']);
+} catch (PawPaymentsApiException $e) {
+    error_log('Paw API error: ' . $e->getCode() . ' ' . $e->getMessage());
+}
+```
+
+The client always returns the unwrapped `result` object from the standard `{ ok, result }` response envelope, and throws `PawPaymentsApiException` (with the upstream error `code`, `message`, and HTTP status) for both transport and API failures.
+
+## Methods
+
+The client has one method per Native V2 endpoint the plugins and integrations
+use — the catalog (assets, rates), balance and ledger, invoices, payouts (single
+and batch), webhook deliveries and permanent addresses. The
+[SDK README](https://github.com/pawpayments/php-sdk#methods) lists them with
+their parameters. Request bodies are passed through as the API takes them: see
+the [API Reference](/api-reference/invoices/create-an-invoice) for the fields.
+
+`createInvoice()` returns the created invoice, its `payment_url` included. Store
+`payment_url` if you need the link later: no other endpoint returns it.
+
+`createPayout()` and `createPayoutBatch()` take the `x-uniq-id` as `$uniqId`.
+Pass your own and reuse it when you retry a call whose answer you did not get;
+without one the client makes a new id on every call, so a second call after a
+timeout can pay twice. See [Payouts and IP allowlists](/authentication#payouts-and-ip-allowlists).
+
+## Webhook verification
+
+`PawPayments\Sdk\Webhook::verifyRawBody()` validates the HMAC‑SHA256 signature delivered in the `X-Paw-Signature` header. Use the **raw request body** — JSON‑re‑encoding the payload before hashing will break the comparison.
+
+```php
+use PawPayments\Sdk\Webhook;
+
+$raw     = file_get_contents('php://input');
+$sigHdr  = $_SERVER['HTTP_X_PAW_SIGNATURE'] ?? '';
+$payload = json_decode($raw, true) ?: [];
+
+if (!Webhook::verifyRawBody($raw, $sigHdr, $apiKey)) {
+    http_response_code(401);
+    echo 'Invalid signature';
+    return;
+}
+
+if (!empty($payload['permanent_address_id'])) {
+    http_response_code(200);
+    echo 'OK';
+    return;
+}
+
+// Process $payload['order_id'], $payload['status'], $payload['fiat_amount']…
+```

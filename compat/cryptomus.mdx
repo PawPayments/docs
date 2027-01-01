@@ -1,0 +1,104 @@
+---
+title: Cryptomus
+description: Cryptomus-compatible routes, authentication, webhooks, and unsupported features.
+---
+
+<Note>
+  The Compatibility API works with the live API key of an approved merchant.
+  See [Migrate from another provider](/compat/overview).
+</Note>
+
+Use this base URL in an existing Cryptomus integration:
+
+```text
+https://api.pawpayments.com/compat/cryptomus/v1
+```
+
+Requests keep the Cryptomus authentication format:
+
+| Header | Value |
+|---|---|
+| `merchant` | Paw merchant ID as a string. |
+| `sign` | `md5(base64(json_body) + api_key)` |
+
+The same Paw `api_key` is used as both the Cryptomus payment key and payout key.
+
+Payout routes require the caller IP address to be present in the merchant's payout IP whitelist.
+
+## Supported
+
+Supported categories:
+
+- Payments: create, info, list, resend, services, test webhook
+- Payouts: create, info, list, services, test webhook
+- Static wallet (deposits to it are reported in our [native webhook format](/webhooks))
+- Balance
+- Exchange rates (`GET /exchange-rate/{currency}/list`)
+
+Lists come in pages of 100: pass `nextCursor` of the answer as `?cursor=`. `date_from` and `date_to` work as at
+Cryptomus.
+
+## Order ID
+
+`order_id` is yours: we store the value you send (up to 255 characters) and
+return it in every response and webhook, and `payment/info`, `payment/resend`
+and `payout/info` find the invoice or payout by it.
+
+One `order_id` has one invoice: repeating the request returns the existing one.
+When that invoice has expired unpaid, send `is_refresh: true` to replace it. The
+new invoice has the same `order_id`, a new `uuid` and address, and the amount of
+the new request. A late payment to the old one is still reported under the same
+`order_id`.
+
+## Underpaid invoices
+
+With `is_payment_multiple` on (the default) the customer can pay the rest of an
+underpaid invoice: its status is `wrong_amount_waiting`. With `false` the first
+payment is final, and an underpaid invoice is `wrong_amount`.
+
+## Payout amount
+
+`currency` says what `amount` is in. For a fiat, `to_currency` names the coin to pay out in, and we convert at our rate.
+For a coin, leave `to_currency` out: a different one is refused. A coin on several networks needs `network`. `memo` is
+refused on TON, XRP and Monero, where a transfer without it would be lost; elsewhere it is only a note.
+
+## Test webhooks
+
+`POST /v1/test-webhook/payment` and `/payout` send a signed webhook with the `status` you ask for to your
+`url_callback` right away. With `order_id` or `uuid` it carries the data of that invoice or payout (for a payout, your
+IP has to be whitelisted); nothing is changed.
+If your URL does not answer with `2xx`, the response says so.
+
+## Not Supported
+
+These features are not available and return a provider-shaped `501 NOT_SUPPORTED` response:
+
+- `POST /v1/payment/mark-as-paid`
+- `POST /v1/payment/qr`
+- `POST /v1/payment/refund`
+- `/v1/wallet/*` (QR code, block address)
+- `/v1/recurrence/*`
+
+The personal-account API (`/v2/user-api/*`) has no compatibility route at all:
+there is no `v2` base, so its requests get `404`.
+
+These request fields are accepted but ignored:
+
+- `course_source`
+- payout `priority`
+- payout `from_currency`
+
+Code-based discounts are not supported. `discount_percent` (-99 to 90) lowers or raises what the customer pays. As at
+Cryptomus, it applies only to an invoice in one given coin.
+
+## Who pays the commission
+
+The commission is charged to one side in full. Invoice `subtract` (0–100, the share charged to the client) picks it: `50` and above — the client pays it on top of the amount, below `50` — it is deducted from what you receive. When a request has no `subtract`, the merchant's **Commission** setting in the dashboard (Settings) applies (the client, unless you changed it). Any other value is rejected with `422`.
+
+## Webhooks
+
+Cryptomus-compatible invoices and payouts send a JSON IPN body with a `sign` field in the body. The signature uses the same `md5(base64(json_body_without_sign) + api_key)` pattern expected by Cryptomus integrations.
+
+PHP-style slash escaping is enabled by default for signature generation, matching common Cryptomus and Heleket PHP examples. Disable the merchant setting `cryptomus_php_slashes` only if the merchant-side verifier expects unescaped slashes.
+
+For the full list of supported providers, see the [migration overview](./overview).

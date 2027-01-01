@@ -1,0 +1,128 @@
+---
+title: Webhooks
+description: Outgoing webhook format, delivery semantics, and signature verification.
+---
+
+When an invoice changes status, PawPayments POSTs an invoice snapshot (JSON)
+to the merchant's `notify_url` (per-invoice override) or to the merchant-level
+`callback_url`. Delivery is **automatic** and **idempotent** — every merchant
+receives at most one webhook per terminal transition of each invoice.
+
+## Delivery guarantees
+
+- **Automatic.** Fires on every status change of an invoice created via
+  `POST /api/v2/invoices` (and on auto-created invoices bound to permanent
+  addresses).
+- **Persistent retries.** Delivery attempts run as a durable background job,
+  so they survive process restarts.
+  On 2xx → done. On 4xx (except `408`/`425`/`429`) → give up immediately
+  (merchant is presumed misconfigured). Otherwise the job is retried with
+  exponential backoff: **{/* fact:webhook_retry_delays */}30s, 1m, 2m, 5m, 10m, 20m, 40m, 80m, 160m{/* /fact */}** —
+  up to **{/* fact:webhook_attempts */}10{/* /fact */} attempts** in all ({/* fact:webhook_retry_span */}about 5 hours{/* /fact */}).
+- **URL safety.** Each attempt DNS-resolves the callback and refuses to
+  deliver if the host is private, loopback or link-local; that refusal is
+  final and logged as an attempt too (with a human-readable reason). A host
+  that cannot be resolved at that moment is retried like an unreachable
+  endpoint.
+- **Source IPs.** Webhooks are currently sent from the subnet
+  `139.64.146.0/24`. These addresses may change at any time without
+  notice, so an IP allowlist is not a reliable way to authenticate
+  webhooks. Verify the `X-Paw-Signature` header on every request instead
+  (see the verification examples below). If you also restrict by IP,
+  treat it as an extra layer on top of the signature check, not a
+  replacement for it.
+- **Audit log.** Every delivery attempt is recorded: URL, status code,
+  response body (first {/* fact:webhook_response_snippet */}500{/* /fact */} characters), attempt number, and timestamp. Inspect
+  via `GET /api/v2/notifications` or replay a specific invoice on demand
+  via `POST /api/v2/invoices/{id}/notify`.
+
+## Headers
+
+| Header | Purpose |
+|---|---|
+| `Content-Type: application/json` | Body is a single JSON object. |
+| `User-Agent: Mozilla/5.0 (compatible; PawWebhook/2.0; ...)` | Identifies the sender. |
+| `X-Paw-Signature` | HMAC-SHA256 of the **exact raw body** keyed with the merchant's API key (hex-encoded). |
+| `X-Paw-Sandbox: true` | Present only on sandbox deliveries. |
+
+
+## Payload
+
+The payload is the invoice exactly as `GET /api/v2/invoices/{id}` returns it,
+plus `external_id`, which the read endpoints withhold. Every field is described
+once, in the `Invoice` schema of
+[Get an invoice by id](/api-reference/invoices/get-an-invoice-by-id): what
+`amount`, `received_amount`, `fiat_amount`, `initial_fiat_amount`,
+`processed_at`, `deposit_tag` and the rest mean. Authenticity is established
+exclusively by the `X-Paw-Signature` header — there is no `signature` field
+inside the JSON body.
+
+`external_id` is the public checkout id (UUID). It is delivered here and nowhere
+else: it is also the credential a payer presents to refund their own flagged
+payment, so `GET /api/v2/invoices` and `GET /api/v2/invoices/{id}` do not return
+it. Do not build checkout links from it: keep the `payment_url` the create
+response returned.
+
+Delivery notes:
+
+- Every status change is delivered except the move to `expired` (`expires_at`
+  passed with nothing credited — also when the payments that arrived add up to
+  less than {/* fact:tiny_payment_usd */}$2{/* /fact */}, which is not credited): it shows on
+  `GET /api/v2/invoices/{id}` but is never pushed.
+- `cancelled` is a `STATIC` invoice left `partially_paid` at `expires_at`; the
+  partial credit is **kept** — see [Billing types](./billing-type).
+- `refunding`, `refunded` and `refund_failed_needs_review` follow a flagged
+  (`high_risk`) payment while it is returned to the payer — see
+  [Flagged payments and refunds](./refunds).
+- A final webhook (`success`, `paid_over`, `failed`, `high_risk`,
+  `cancelled`) carries the authoritative payment state — treat it as the
+  source of truth and disregard any earlier `confirming` / `partially_paid`
+  deliveries for the same invoice.
+- Settle against `initial_fiat_amount`, the amount the invoice was issued for:
+  `fiat_amount` on a settled invoice can land a fraction under it (or take the
+  larger of the two on `paid_over`).
+
+## Verification (Node.js)
+
+```ts
+import crypto from "node:crypto";
+
+function verify(rawBody: Buffer, signatureHeader: string, apiKey: string) {
+  const expected = crypto
+    .createHmac("sha256", apiKey)
+    .update(rawBody)
+    .digest("hex");
+  return crypto.timingSafeEqual(
+    Buffer.from(expected),
+    Buffer.from(signatureHeader),
+  );
+}
+```
+
+**Important:** verify against the **raw request body** before JSON-parsing.
+Any whitespace / key-reordering will produce a different signature.
+
+## Verification (PHP)
+
+```php
+function verify(string $rawBody, string $signatureHeader, string $apiKey): bool {
+    $expected = hash_hmac('sha256', $rawBody, $apiKey);
+    return hash_equals($expected, $signatureHeader);
+}
+```
+
+## Replay and introspection
+
+- `POST /api/v2/invoices/{id}/notify` — re-fires the webhook for the invoice
+  on demand (useful for recovery or local-dev testing).
+- `GET /api/v2/notifications` — paginated audit log of every delivery
+  attempt (successful, retrying, or given up).
+
+## Sandbox webhooks
+
+Sandbox deliveries are identical in shape, with two markers: the payload carries
+`"sandbox": true` and the request carries `X-Paw-Sandbox: true`. The signature
+is keyed with the **sandbox** API key, so a receiver verifying against the live
+key will reject a sandbox webhook — verify with whichever key that environment
+is configured with. See [Sandbox](/sandbox) for driving invoices through their
+lifecycle by hand.
